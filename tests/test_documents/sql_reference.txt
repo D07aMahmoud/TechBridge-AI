@@ -1,0 +1,1 @@
+SQL (Structured Query Language) is used to manage and query relational databases. The SELECT statement retrieves data from database tables.
