@@ -1,9 +1,12 @@
 
+import pytest
+
 from app.services.exam_analysis_service import (
     exam_analysis_service
 )
 
 
+@pytest.mark.live
 def test_exam_analysis_with_real_gemini():
 
     result = exam_analysis_service.analyze_answer(

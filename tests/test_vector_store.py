@@ -1,8 +1,11 @@
 
+import pytest
+
 from app.services.embedding_service import embedding_service
 from app.services.vector_store import vector_store
 
 
+@pytest.mark.live
 def test_vector_store_retrieval():
 
     documents = [

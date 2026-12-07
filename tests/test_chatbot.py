@@ -1,22 +1,14 @@
 
-from pathlib import Path
 from docx import Document
 
 from app.rag.rag_pipeline import rag_pipeline
 from app.services.chatbot_service import chatbot_service
 
 
-def test_chatbot_answer(monkeypatch):
+def test_chatbot_answer(monkeypatch, tmp_path):
 
-    # 1. Create test document
-    test_file = Path(
-        "tests/test_documents/sql_reference.docx"
-    )
-
-    test_file.parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    # 1. Create test document in isolated temporary directory
+    test_file = tmp_path / "sql_reference.docx"
 
     document = Document()
 
@@ -29,7 +21,17 @@ def test_chatbot_answer(monkeypatch):
 
     document.save(test_file)
 
-    # 2. Ingest document
+    # 2. Mock embeddings so unit test runs offline
+    monkeypatch.setattr(
+        "app.rag.rag_pipeline.embedding_service.generate_embeddings",
+        lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+    monkeypatch.setattr(
+        "app.rag.rag_pipeline.embedding_service.generate_embedding",
+        lambda text: [0.1, 0.2, 0.3]
+    )
+
+    # 3. Ingest document
     rag_pipeline.ingest_document(
         file_path=str(test_file),
         course_id="chatbot_test_course",

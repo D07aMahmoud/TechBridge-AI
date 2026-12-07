@@ -1,7 +1,10 @@
 
+import pytest
+
 from app.services.gemini_service import gemini_service
 
 
+@pytest.mark.live
 def test_gemini_live_response():
 
     response = gemini_service.generate_response(

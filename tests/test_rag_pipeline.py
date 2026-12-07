@@ -1,7 +1,10 @@
 
+import pytest
+
 from app.rag.rag_pipeline import rag_pipeline
 
 
+@pytest.mark.live
 def test_rag_document_ingestion_and_retrieval():
 
     # 1. Ingest document

@@ -1,5 +1,5 @@
 
-from pathlib import Path
+import pytest
 from docx import Document
 
 from app.rag.rag_pipeline import rag_pipeline
@@ -8,12 +8,11 @@ from app.services.exam_analysis_service import (
 )
 
 
-def test_exam_analysis_with_rag():
+@pytest.mark.live
+def test_exam_analysis_with_rag(tmp_path):
 
-    # 1. Create a course document
-    test_file = Path(
-        "tests/test_documents/sql_exam_reference.docx"
-    )
+    # 1. Create a course document in isolated temporary directory
+    test_file = tmp_path / "sql_exam_reference.docx"
 
     document = Document()
 
