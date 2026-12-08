@@ -1,7 +1,12 @@
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from app.core.exceptions import AIProviderAuthError, AIProviderError
+from app.core.exceptions import (
+    AIProviderAuthError,
+    AIProviderError,
+    AIResponseError,
+    ConfigurationError,
+)
 from app.core.logging import redact_secrets
 
 TaskType = Literal[
@@ -42,6 +47,7 @@ class LLMRequest:
     temperature: float | None = None
     timeout_seconds: float | None = None
     fallback_on_response_error: bool = False
+    max_retries: int | None = None
 
 
 @dataclass(frozen=True)
@@ -75,21 +81,69 @@ class StructuredLLMProvider(LLMProvider, Protocol):
         ...
 
 
+def _extract_status_code(exc: Exception) -> int | None:
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
+    response = getattr(exc, "response", None)
+    resp_code = getattr(response, "status_code", None)
+    return resp_code if isinstance(resp_code, int) else None
+
+
 def is_auth_status_error(exc: Exception) -> bool:
     """Detect whether an SDK or HTTP exception represents a 401/403 auth failure."""
-    status_code = getattr(exc, "status_code", None)
-    if status_code in (401, 403):
+    if _extract_status_code(exc) in (401, 403):
         return True
-
-    code = getattr(exc, "code", None)
-    if code in (401, 403):
-        return True
-
-    response = getattr(exc, "response", None)
-    if getattr(response, "status_code", None) in (401, 403):
-        return True
-
     return type(exc).__name__ in _AUTH_ERROR_NAMES
+
+
+_NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+_NON_RETRYABLE_ERROR_NAMES = frozenset({
+    "BadRequestError",
+    "NotFoundError",
+    "UnprocessableEntityError",
+})
+_NON_RETRYABLE_ERROR_MARKERS = (
+    "not installed",
+    "not found",
+    "does not exist",
+    "is not supported",
+    "invalid request",
+    "invalid argument",
+    "http 400",
+    "http 404",
+)
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_RETRYABLE_ERROR_NAMES = frozenset({
+    "ServerError",
+    "RateLimitError",
+    "APITimeoutError",
+    "APIConnectionError",
+    "Timeout",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "ConnectionError",
+    "TimeoutError",
+})
+_RETRYABLE_ERROR_MARKERS = (
+    "timeout",
+    "timed out",
+    "connection",
+    "rate limit",
+    "rate limited",
+    "too many requests",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "service unavailable",
+    "temporarily",
+    "overloaded",
+    "reset by peer",
+    "servererror",
+)
 
 
 def wrap_provider_exception(
@@ -100,6 +154,8 @@ def wrap_provider_exception(
 ) -> AIProviderError:
     """Log a redacted error and return AIProviderAuthError (401/403) or AIProviderError."""
     exc_name = type(exc).__name__
+    status_code = _extract_status_code(exc)
+    exc_msg_lower = str(exc).lower()
     logger.error(
         "%s %s (%s): %s",
         provider_name,
@@ -109,9 +165,83 @@ def wrap_provider_exception(
     )
     if is_auth_status_error(exc):
         return AIProviderAuthError(
-            f"{provider_name} authentication/authorization failed ({exc_name})."
+            f"{provider_name} authentication/authorization failed ({exc_name}).",
+            status_code=status_code,
+            retryable=False,
         )
-    return AIProviderError(
-        f"{provider_name} {action} ({exc_name})."
+
+    is_non_retryable = (
+        status_code in _NON_RETRYABLE_STATUS_CODES
+        or exc_name in _NON_RETRYABLE_ERROR_NAMES
+        or any(marker in exc_msg_lower for marker in _NON_RETRYABLE_ERROR_MARKERS)
     )
+    if is_non_retryable:
+        return AIProviderError(
+            f"{provider_name} {action} ({exc_name}).",
+            status_code=status_code,
+            retryable=False,
+        )
+
+    is_retryable = (
+        status_code in _RETRYABLE_STATUS_CODES
+        or exc_name in _RETRYABLE_ERROR_NAMES
+        or any(marker in exc_msg_lower for marker in _RETRYABLE_ERROR_MARKERS)
+    )
+    return AIProviderError(
+        f"{provider_name} {action} ({exc_name}).",
+        status_code=status_code,
+        retryable=is_retryable if is_retryable else None,
+    )
+
+
+def is_retryable_provider_error(exc: Exception) -> bool:
+    """Return True only for bounded-retryable transient provider failures."""
+    if isinstance(
+        exc,
+        (
+            ValueError,
+            ConfigurationError,
+            AIProviderAuthError,
+            AIResponseError,
+        ),
+    ):
+        return False
+
+    if not isinstance(exc, AIProviderError):
+        return False
+
+    explicit_retryable = getattr(exc, "retryable", None)
+    if explicit_retryable is False:
+        return False
+    if explicit_retryable is True:
+        return True
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code in _NON_RETRYABLE_STATUS_CODES:
+        return False
+    if status_code in _RETRYABLE_STATUS_CODES:
+        return True
+
+    message = str(exc).lower()
+    if any(marker in message for marker in _NON_RETRYABLE_ERROR_MARKERS):
+        return False
+
+    return any(marker in message for marker in _RETRYABLE_ERROR_MARKERS)
+
+
+def build_usage_metadata(
+    *,
+    input_tokens: Any = None,
+    output_tokens: Any = None,
+    total_tokens: Any = None,
+) -> dict[str, object]:
+    """Normalize integer token-usage counts when reported by a provider."""
+    metadata: dict[str, object] = {}
+    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool) and input_tokens >= 0:
+        metadata["input_tokens"] = input_tokens
+    if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens >= 0:
+        metadata["output_tokens"] = output_tokens
+    if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) and total_tokens >= 0:
+        metadata["total_tokens"] = total_tokens
+    return metadata
 

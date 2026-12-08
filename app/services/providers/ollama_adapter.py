@@ -9,6 +9,7 @@ from app.core.config import (
     DEFAULT_OLLAMA_READ_TIMEOUT_SECONDS,
     get_ollama_base_url,
     get_provider_model,
+    get_provider_timeout,
     is_ollama_enabled,
 )
 from app.core.exceptions import (
@@ -22,6 +23,7 @@ from app.services.llm_provider import (
     LLMRequest,
     LLMResponse,
     ProviderCapabilities,
+    build_usage_metadata,
     wrap_provider_exception,
 )
 
@@ -107,10 +109,11 @@ class OllamaAdapter:
         if request.temperature is not None:
             payload["options"] = {"temperature": request.temperature}
 
+        explicit_read_timeout = get_provider_timeout("ollama", explicit_only=True)
         read_timeout = (
             request.timeout_seconds
             if request.timeout_seconds is not None
-            else self._read_timeout
+            else (explicit_read_timeout if explicit_read_timeout is not None else self._read_timeout)
         )
 
         try:
@@ -122,15 +125,27 @@ class OllamaAdapter:
             status_code = getattr(response, "status_code", 200)
             if status_code in (401, 403):
                 raise AIProviderAuthError(
-                    f"Ollama authentication/authorization failed (HTTP {status_code})."
+                    f"Ollama authentication/authorization failed (HTTP {status_code}).",
+                    status_code=status_code,
+                    retryable=False,
+                )
+            if status_code in (400, 404, 422):
+                raise AIProviderError(
+                    f"Ollama model '{model_name}' or request unavailable/invalid (HTTP {status_code}).",
+                    status_code=status_code,
+                    retryable=False,
                 )
             if status_code >= 400:
                 raise AIProviderError(
-                    f"Ollama provider request failed (HTTP {status_code})."
+                    f"Ollama provider request failed (HTTP {status_code}).",
+                    status_code=status_code,
+                    retryable=status_code in (408, 429) or status_code >= 500,
                 )
             data = response.json()
         except (ConfigurationError, AIProviderError, AIResponseError):
             raise
+        except ValueError as exc:
+            raise AIResponseError("Ollama returned malformed JSON payload.") from exc
         except Exception as exc:
             raise wrap_provider_exception(
                 "Ollama",
@@ -139,14 +154,23 @@ class OllamaAdapter:
                 logger,
             ) from None
 
-        text = data.get("response") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise AIResponseError("Ollama returned an empty or invalid response.")
+
+        text = data.get("response")
         if not isinstance(text, str) or not text.strip():
             raise AIResponseError("Ollama returned an empty or invalid response.")
+
+        metadata = build_usage_metadata(
+            input_tokens=data.get("prompt_eval_count"),
+            output_tokens=data.get("eval_count"),
+        )
 
         return LLMResponse(
             text=text,
             provider=self.name,
             model=model_name,
+            metadata=metadata,
         )
 
     def generate_response(self, prompt: str) -> str:

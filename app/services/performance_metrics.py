@@ -66,6 +66,16 @@ class SubmissionSummary:
 
 
 @dataclass(frozen=True)
+class AssessmentSummary:
+    recorded_count: int
+    scored_count: int
+    insufficient_evidence_count: int
+    human_review_flagged_count: int
+    average_score: float | None
+    extracted_mistakes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class DeterministicPerformanceMetrics:
     student_id: str
     grade_count: int
@@ -78,6 +88,14 @@ class DeterministicPerformanceMetrics:
     submission_summary: SubmissionSummary
     recurring_error_counts: dict[str, int]
     data_quality_notes: tuple[str, ...]
+    assessment_summary: AssessmentSummary = AssessmentSummary(
+        recorded_count=0,
+        scored_count=0,
+        insufficient_evidence_count=0,
+        human_review_flagged_count=0,
+        average_score=None,
+        extracted_mistakes=(),
+    )
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -90,6 +108,7 @@ class DeterministicPerformanceMetrics:
             "progress": self.progress,
             "subject_summaries": [asdict(item) for item in self.subject_summaries],
             "submission_summary": asdict(self.submission_summary),
+            "assessment_summary": asdict(self.assessment_summary),
             "recurring_error_counts": dict(self.recurring_error_counts),
             "data_quality_notes": list(self.data_quality_notes),
         }
@@ -146,16 +165,70 @@ def compute_deterministic_metrics(
         subject_display_names.setdefault(subject_key, grade.subject.strip())
         by_subject.setdefault(subject_key, []).append(pct)
 
-    average_score = (
-        round(sum(normalized_percentages) / len(normalized_percentages), 2)
-        if normalized_percentages
+    # 1b. Exam assessments summary (consumes ExamAnalysisService records safely)
+    assessment_scores: list[float] = []
+    insufficient_evidence_count = 0
+    human_review_flagged_count = 0
+    extracted_mistakes: list[str] = []
+    seen_mistakes: set[str] = set()
+
+    for assessment in student_data.exam_assessments:
+        if assessment.human_review_recommended:
+            human_review_flagged_count += 1
+        if assessment.status == "insufficient_evidence":
+            insufficient_evidence_count += 1
+        elif assessment.answer_score is not None:
+            score_val = float(assessment.answer_score)
+            assessment_scores.append(score_val)
+            if assessment.subject and not normalized_percentages:
+                subj_key = assessment.subject.strip().lower()
+                subject_display_names.setdefault(subj_key, assessment.subject.strip())
+                by_subject.setdefault(subj_key, []).append(score_val)
+
+        for mistake in assessment.mistakes:
+            key = mistake.strip().lower()
+            if key and key not in seen_mistakes:
+                seen_mistakes.add(key)
+                extracted_mistakes.append(mistake.strip())
+
+    assessment_avg = (
+        round(sum(assessment_scores) / len(assessment_scores), 2)
+        if assessment_scores
         else None
     )
+    if insufficient_evidence_count > 0:
+        notes.append(
+            f"{insufficient_evidence_count} exam assessment(s) had insufficient_evidence and were excluded from numeric scoring."
+        )
+    if human_review_flagged_count > 0:
+        notes.append(
+            f"{human_review_flagged_count} exam assessment(s) were flagged for human instructor review."
+        )
+
+    assessment_summary = AssessmentSummary(
+        recorded_count=len(student_data.exam_assessments),
+        scored_count=len(assessment_scores),
+        insufficient_evidence_count=insufficient_evidence_count,
+        human_review_flagged_count=human_review_flagged_count,
+        average_score=assessment_avg,
+        extracted_mistakes=tuple(extracted_mistakes),
+    )
+
+    if normalized_percentages:
+        average_score = round(sum(normalized_percentages) / len(normalized_percentages), 2)
+    elif assessment_avg is not None:
+        average_score = assessment_avg
+        notes.append(
+            "Derived average_score and overall_performance from verified exam_assessments because no gradebook items were supplied."
+        )
+    else:
+        average_score = None
+
     overall_performance = classify_performance_band(average_score)
 
     if average_score is None:
         notes.append(
-            "No graded items supplied; overall_performance is Insufficient Data and average_score is null."
+            "No graded items or scored exam assessments supplied; overall_performance is Insufficient Data and average_score is null."
         )
 
     subject_summaries = tuple(
@@ -259,6 +332,7 @@ def compute_deterministic_metrics(
         submission_summary=submission_summary,
         recurring_error_counts=recurring_error_counts,
         data_quality_notes=tuple(notes),
+        assessment_summary=assessment_summary,
     )
 
 

@@ -13,6 +13,17 @@ class AIServiceError(TechBridgeError):
 class AIProviderError(AIServiceError):
     """Raised when an external AI provider call fails or is unavailable."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status_code: int | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+
 
 class AIProviderAuthError(AIProviderError):
     """Raised when an AI provider rejects authentication or authorization (401/403)."""

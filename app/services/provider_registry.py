@@ -8,6 +8,8 @@ from app.core.config import (
     get_openai_api_key,
     get_provider_model,
     is_ollama_enabled,
+    is_provider_enabled,
+    is_sdk_installed,
 )
 from app.core.exceptions import ConfigurationError
 from app.services.llm_provider import ProviderCapabilities, StructuredLLMProvider
@@ -23,39 +25,140 @@ class ProviderSpec:
     factory: Callable[[], StructuredLLMProvider]
 
 
-def _check_gemini_configured() -> bool:
+def _diagnose_cloud_provider(
+    provider: str,
+    *,
+    sdk_module: str,
+    key_getter: Callable[[], str],
+) -> dict[str, object]:
     try:
-        get_gemini_api_key()
-        return True
-    except ConfigurationError:
-        return False
+        enabled = is_provider_enabled(provider)
+    except ConfigurationError as exc:
+        return {
+            "provider": provider,
+            "available": False,
+            "enabled": False,
+            "configured": False,
+            "dependency_installed": is_sdk_installed(sdk_module),
+            "reason": str(exc),
+        }
+    if not enabled:
+        return {
+            "provider": provider,
+            "available": False,
+            "enabled": False,
+            "configured": False,
+            "dependency_installed": is_sdk_installed(sdk_module),
+            "reason": f"{provider.upper()}_ENABLED=false",
+        }
+    try:
+        key_getter()
+        get_provider_model(provider)
+    except ConfigurationError as exc:
+        return {
+            "provider": provider,
+            "available": False,
+            "enabled": True,
+            "configured": False,
+            "dependency_installed": is_sdk_installed(sdk_module),
+            "reason": str(exc),
+        }
+    dep_ok = is_sdk_installed(sdk_module)
+    if not dep_ok:
+        return {
+            "provider": provider,
+            "available": False,
+            "enabled": True,
+            "configured": True,
+            "dependency_installed": False,
+            "reason": f"optional SDK '{sdk_module}' is not installed",
+        }
+    return {
+        "provider": provider,
+        "available": True,
+        "enabled": True,
+        "configured": True,
+        "dependency_installed": True,
+        "reason": "ready",
+    }
+
+
+def _diagnose_ollama() -> dict[str, object]:
+    try:
+        enabled = is_ollama_enabled()
+    except ConfigurationError as exc:
+        return {
+            "provider": "ollama",
+            "available": False,
+            "enabled": False,
+            "configured": False,
+            "dependency_installed": is_sdk_installed("requests"),
+            "reason": str(exc),
+        }
+    if not enabled:
+        return {
+            "provider": "ollama",
+            "available": False,
+            "enabled": False,
+            "configured": False,
+            "dependency_installed": is_sdk_installed("requests"),
+            "reason": "OLLAMA_ENABLED=false",
+        }
+    try:
+        get_ollama_base_url()
+        get_provider_model("ollama")
+    except ConfigurationError as exc:
+        return {
+            "provider": "ollama",
+            "available": False,
+            "enabled": True,
+            "configured": False,
+            "dependency_installed": is_sdk_installed("requests"),
+            "reason": str(exc),
+        }
+    dep_ok = is_sdk_installed("requests")
+    return {
+        "provider": "ollama",
+        "available": dep_ok,
+        "enabled": True,
+        "configured": True,
+        "dependency_installed": dep_ok,
+        "reason": "ready" if dep_ok else "missing 'requests' package",
+    }
+
+
+def _check_gemini_configured() -> bool:
+    return bool(
+        _diagnose_cloud_provider(
+            "gemini",
+            sdk_module="google.genai",
+            key_getter=get_gemini_api_key,
+        )["available"]
+    )
 
 
 def _check_openai_configured() -> bool:
-    try:
-        get_openai_api_key()
-        return True
-    except ConfigurationError:
-        return False
+    return bool(
+        _diagnose_cloud_provider(
+            "openai",
+            sdk_module="openai",
+            key_getter=get_openai_api_key,
+        )["available"]
+    )
 
 
 def _check_groq_configured() -> bool:
-    try:
-        get_groq_api_key()
-        return True
-    except ConfigurationError:
-        return False
+    return bool(
+        _diagnose_cloud_provider(
+            "groq",
+            sdk_module="groq",
+            key_getter=get_groq_api_key,
+        )["available"]
+    )
 
 
 def _check_ollama_configured() -> bool:
-    try:
-        if not is_ollama_enabled():
-            return False
-        get_ollama_base_url()
-        get_provider_model("ollama")
-        return True
-    except ConfigurationError:
-        return False
+    return bool(_diagnose_ollama()["available"])
 
 
 def _build_gemini_adapter() -> StructuredLLMProvider:
@@ -167,6 +270,31 @@ class ProviderRegistry:
         if spec is None:
             return False
         return spec.is_configured()
+
+    def diagnose_availability(self, name: str) -> dict[str, object]:
+        """Return structured non-network diagnostics for why a provider is available or not."""
+        key = name.strip().lower()
+        if key == "gemini":
+            if key in self._instances:
+                return {"provider": key, "available": True, "enabled": True, "configured": True, "dependency_installed": True, "reason": "injected instance"}
+            return _diagnose_cloud_provider("gemini", sdk_module="google.genai", key_getter=get_gemini_api_key)
+        if key == "openai":
+            if key in self._instances:
+                return {"provider": key, "available": True, "enabled": True, "configured": True, "dependency_installed": True, "reason": "injected instance"}
+            return _diagnose_cloud_provider("openai", sdk_module="openai", key_getter=get_openai_api_key)
+        if key == "groq":
+            if key in self._instances:
+                return {"provider": key, "available": True, "enabled": True, "configured": True, "dependency_installed": True, "reason": "injected instance"}
+            return _diagnose_cloud_provider("groq", sdk_module="groq", key_getter=get_groq_api_key)
+        if key == "ollama":
+            if key in self._instances:
+                return {"provider": key, "available": True, "enabled": True, "configured": True, "dependency_installed": True, "reason": "injected instance"}
+            return _diagnose_ollama()
+        spec = self._specs.get(key)
+        if spec is None:
+            return {"provider": key, "available": False, "enabled": False, "configured": False, "dependency_installed": False, "reason": "unknown provider"}
+        ok = spec.is_configured()
+        return {"provider": key, "available": ok, "enabled": ok, "configured": ok, "dependency_installed": True, "reason": "ready" if ok else "unconfigured"}
 
     def get_available_providers(self) -> list[str]:
         """Return registered providers that currently pass local config checks."""

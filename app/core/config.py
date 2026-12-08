@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import math
 import os
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,6 +24,8 @@ DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_CONNECT_TIMEOUT_SECONDS = 1.5
 DEFAULT_OLLAMA_READ_TIMEOUT_SECONDS = 30.0
 DEFAULT_CLOUD_TIMEOUT_SECONDS = 30.0
+DEFAULT_LLM_TRANSIENT_RETRIES = 0
+MAX_LLM_TRANSIENT_RETRIES = 2
 
 _COMMON_PLACEHOLDER_KEYS = frozenset({
     "your-gemini-api-key-here",
@@ -204,17 +208,123 @@ def get_ollama_base_url() -> str:
     return normalized
 
 
-def is_ollama_enabled() -> bool:
-    """Return whether local Ollama fallback is enabled via OLLAMA_ENABLED (default False)."""
-    raw = _clean_env_value(os.getenv("OLLAMA_ENABLED"))
+def _parse_bool_env(env_name: str, raw: str | None, *, default: bool) -> bool:
     if raw is None or raw == "":
-        return False
+        return default
     lowered = raw.lower()
     if lowered in {"1", "true", "yes", "on"}:
         return True
     if lowered in {"0", "false", "no", "off"}:
         return False
-    raise ConfigurationError(f"Invalid OLLAMA_ENABLED boolean value: {raw!r}")
+    raise ConfigurationError(f"Invalid {env_name} boolean value: {raw!r}")
+
+
+def is_ollama_enabled() -> bool:
+    """Return whether local Ollama fallback is enabled via OLLAMA_ENABLED (default False)."""
+    raw = _clean_env_value(os.getenv("OLLAMA_ENABLED"))
+    return _parse_bool_env("OLLAMA_ENABLED", raw, default=False)
+
+
+def is_provider_enabled(provider: str) -> bool:
+    """Return whether the specified LLM provider is enabled via configuration."""
+    normalized = provider.strip().lower()
+    if normalized == "ollama":
+        return is_ollama_enabled()
+    env_map = {
+        "gemini": "GEMINI_ENABLED",
+        "openai": "OPENAI_ENABLED",
+        "groq": "GROQ_ENABLED",
+    }
+    env_name = env_map.get(normalized)
+    if env_name is None:
+        raise ConfigurationError(f"Unsupported provider: {provider!r}")
+    raw = _clean_env_value(os.getenv(env_name))
+    return _parse_bool_env(env_name, raw, default=True)
+
+
+def get_provider_base_url(provider: str) -> str | None:
+    """Return validated base URL override for a provider, or None when unset."""
+    normalized = provider.strip().lower()
+    if normalized == "ollama":
+        return get_ollama_base_url()
+    env_map = {
+        "gemini": "GEMINI_BASE_URL",
+        "openai": "OPENAI_BASE_URL",
+        "groq": "GROQ_BASE_URL",
+    }
+    env_name = env_map.get(normalized)
+    if env_name is None:
+        raise ConfigurationError(f"Unsupported provider: {provider!r}")
+    raw = _clean_env_value(os.getenv(env_name))
+    if not raw:
+        return None
+    cleaned = raw.rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        raise ConfigurationError(f"{env_name} must start with http:// or https://.")
+    return cleaned
+
+
+def get_provider_timeout(
+    provider: str,
+    *,
+    explicit_only: bool = False,
+) -> float | None:
+    """Return configured positive finite request timeout (seconds) for a provider."""
+    normalized = provider.strip().lower()
+    env_map = {
+        "gemini": "GEMINI_TIMEOUT_SECONDS",
+        "openai": "OPENAI_TIMEOUT_SECONDS",
+        "groq": "GROQ_TIMEOUT_SECONDS",
+        "ollama": "OLLAMA_READ_TIMEOUT_SECONDS",
+    }
+    env_name = env_map.get(normalized)
+    if env_name is None:
+        raise ConfigurationError(f"Unsupported provider: {provider!r}")
+
+    raw = _clean_env_value(os.getenv(env_name))
+    selected_name = env_name
+    if not raw:
+        raw = _clean_env_value(os.getenv("LLM_TIMEOUT_SECONDS"))
+        selected_name = "LLM_TIMEOUT_SECONDS"
+    if not raw:
+        if explicit_only:
+            return None
+        return (
+            DEFAULT_OLLAMA_READ_TIMEOUT_SECONDS
+            if normalized == "ollama"
+            else DEFAULT_CLOUD_TIMEOUT_SECONDS
+        )
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{selected_name} must be a positive number.") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ConfigurationError(f"{selected_name} must be a positive finite number.")
+    return parsed
+
+
+def get_llm_transient_retries() -> int:
+    """Return bounded per-provider transient retry count from LLM_TRANSIENT_RETRIES."""
+    raw = _clean_env_value(os.getenv("LLM_TRANSIENT_RETRIES"))
+    if not raw:
+        return DEFAULT_LLM_TRANSIENT_RETRIES
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError("LLM_TRANSIENT_RETRIES must be an integer.") from exc
+    if parsed < 0:
+        raise ConfigurationError("LLM_TRANSIENT_RETRIES cannot be negative.")
+    return min(parsed, MAX_LLM_TRANSIENT_RETRIES)
+
+
+def is_sdk_installed(module_name: str) -> bool:
+    """Safely detect whether an optional SDK package or test stub is importable."""
+    if module_name in sys.modules:
+        return sys.modules[module_name] is not None
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def get_provider_model(provider: str) -> str:
@@ -326,6 +436,21 @@ def get_safe_config_summary() -> dict[str, object]:
     groq_configured = _is_configured_safe(get_groq_api_key)
 
     try:
+        gemini_enabled = is_provider_enabled("gemini")
+    except ConfigurationError:
+        gemini_enabled = False
+
+    try:
+        openai_enabled = is_provider_enabled("openai")
+    except ConfigurationError:
+        openai_enabled = False
+
+    try:
+        groq_enabled = is_provider_enabled("groq")
+    except ConfigurationError:
+        groq_enabled = False
+
+    try:
         ollama_enabled = is_ollama_enabled()
     except ConfigurationError:
         ollama_enabled = False
@@ -334,6 +459,10 @@ def get_safe_config_summary() -> dict[str, object]:
         ollama_url = redact_secrets(get_ollama_base_url())
     except ConfigurationError:
         ollama_url = None
+
+    gemini_sdk = is_sdk_installed("google.genai")
+    openai_sdk = is_sdk_installed("openai")
+    groq_sdk = is_sdk_installed("groq")
 
     gemini_model = _safe_model_summary("gemini")
     openai_model = _safe_model_summary("openai")
@@ -352,19 +481,23 @@ def get_safe_config_summary() -> dict[str, object]:
         "env_file_exists": ENV_FILE.exists(),
         "providers": {
             "gemini": {
-                "configured": gemini_configured,
+                "enabled": gemini_enabled,
+                "configured": gemini_enabled and gemini_configured,
+                "sdk_installed": gemini_sdk,
                 "model": gemini_model,
                 "local": False,
             },
             "openai": {
-                "configured": openai_configured,
-                "sdk_installed": importlib.util.find_spec("openai") is not None,
+                "enabled": openai_enabled,
+                "configured": openai_enabled and openai_configured,
+                "sdk_installed": openai_sdk,
                 "model": openai_model,
                 "local": False,
             },
             "groq": {
-                "configured": groq_configured,
-                "sdk_installed": importlib.util.find_spec("groq") is not None,
+                "enabled": groq_enabled,
+                "configured": groq_enabled and groq_configured,
+                "sdk_installed": groq_sdk,
                 "model": groq_model,
                 "local": False,
             },

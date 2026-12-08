@@ -3,7 +3,12 @@ import os
 from typing import Any, Callable
 
 from app.core import config as app_config
-from app.core.config import get_provider_model
+from app.core.config import (
+    get_provider_base_url,
+    get_provider_model,
+    get_provider_timeout,
+    is_provider_enabled,
+)
 from app.core.exceptions import (
     AIProviderError,
     AIResponseError,
@@ -14,6 +19,7 @@ from app.services.llm_provider import (
     LLMRequest,
     LLMResponse,
     ProviderCapabilities,
+    build_usage_metadata,
     wrap_provider_exception,
 )
 
@@ -79,7 +85,13 @@ class OpenAICompatibleAdapter:
         if self._client is not None:
             return self._client
 
+        if not is_provider_enabled(self.name):
+            raise ConfigurationError(
+                f"{self._display_name} provider is disabled via configuration."
+            )
+
         api_key = self._get_api_key()
+        base_url = get_provider_base_url(self.name)
         try:
             sdk_module = importlib.import_module(self._sdk_module_name)
         except ImportError:
@@ -93,9 +105,13 @@ class OpenAICompatibleAdapter:
                 f"Install '{self._sdk_module_name}' and set {self._api_key_env_name} to enable {self._display_name}."
             ) from None
 
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if base_url is not None:
+            client_kwargs["base_url"] = base_url
+
         try:
             client_cls: Callable[..., Any] = getattr(sdk_module, self._client_class_name)
-            self._client = client_cls(api_key=api_key)
+            self._client = client_cls(**client_kwargs)
         except ConfigurationError:
             raise
         except Exception as exc:
@@ -113,6 +129,11 @@ class OpenAICompatibleAdapter:
         if not isinstance(request.prompt, str) or not request.prompt.strip():
             raise ValueError("Prompt cannot be empty.")
 
+        if not is_provider_enabled(self.name):
+            raise ConfigurationError(
+                f"{self._display_name} provider is disabled via configuration."
+            )
+
         model_name = self._resolve_model_for_call(request.model)
         client = self._get_client()
 
@@ -124,8 +145,13 @@ class OpenAICompatibleAdapter:
             kwargs["response_format"] = {"type": "json_object"}
         if request.temperature is not None:
             kwargs["temperature"] = request.temperature
-        if request.timeout_seconds is not None:
-            kwargs["timeout"] = request.timeout_seconds
+        effective_timeout = (
+            request.timeout_seconds
+            if request.timeout_seconds is not None
+            else get_provider_timeout(self.name, explicit_only=True)
+        )
+        if effective_timeout is not None:
+            kwargs["timeout"] = effective_timeout
 
         try:
             response = client.chat.completions.create(**kwargs)
@@ -152,10 +178,22 @@ class OpenAICompatibleAdapter:
                 f"{self._display_name} returned an empty or invalid response."
             )
 
+        usage = getattr(response, "usage", None)
+        metadata = (
+            build_usage_metadata(
+                input_tokens=getattr(usage, "prompt_tokens", None),
+                output_tokens=getattr(usage, "completion_tokens", None),
+                total_tokens=getattr(usage, "total_tokens", None),
+            )
+            if usage is not None
+            else {}
+        )
+
         return LLMResponse(
             text=text,
             provider=self.name,
             model=model_name,
+            metadata=metadata,
         )
 
     def generate_response(self, prompt: str) -> str:

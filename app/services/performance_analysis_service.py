@@ -40,6 +40,7 @@ class PerformanceAnalysisService:
             student_data.grades,
             student_data.submissions,
             student_data.recurring_errors,
+            student_data.exam_assessments,
             student_data.previous_performance
         ]):
             raise ValueError(

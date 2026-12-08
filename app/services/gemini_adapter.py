@@ -4,7 +4,12 @@ from typing import Any
 from google import genai
 
 from app.core import config as app_config
-from app.core.config import get_gemini_api_key
+from app.core.config import (
+    get_gemini_api_key,
+    get_provider_base_url,
+    get_provider_timeout,
+    is_provider_enabled,
+)
 from app.core.exceptions import (
     AIProviderError,
     AIResponseError,
@@ -15,6 +20,7 @@ from app.services.llm_provider import (
     LLMRequest,
     LLMResponse,
     ProviderCapabilities,
+    build_usage_metadata,
     wrap_provider_exception,
 )
 
@@ -57,9 +63,25 @@ class GeminiAdapter:
         if self._client is not None:
             return self._client
 
+        if not is_provider_enabled("gemini"):
+            raise ConfigurationError(
+                "Gemini provider is disabled via GEMINI_ENABLED=false."
+            )
+
         api_key = get_gemini_api_key()
+        base_url = get_provider_base_url("gemini")
+        explicit_timeout = get_provider_timeout("gemini", explicit_only=True)
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        http_options: dict[str, Any] = {}
+        if base_url is not None:
+            http_options["base_url"] = base_url
+        if explicit_timeout is not None:
+            http_options["timeout"] = int(explicit_timeout * 1000)
+        if http_options:
+            client_kwargs["http_options"] = http_options
+
         try:
-            self._client = genai.Client(api_key=api_key)
+            self._client = genai.Client(**client_kwargs)
         except ConfigurationError:
             raise
         except Exception as exc:
@@ -77,6 +99,11 @@ class GeminiAdapter:
         if not isinstance(request.prompt, str) or not request.prompt.strip():
             raise ValueError("Prompt cannot be empty.")
 
+        if not is_provider_enabled("gemini"):
+            raise ConfigurationError(
+                "Gemini provider is disabled via GEMINI_ENABLED=false."
+            )
+
         raw_model = request.model if request.model is not None else self.model
         model_name = raw_model.strip() if isinstance(raw_model, str) else ""
         if not model_name:
@@ -89,6 +116,8 @@ class GeminiAdapter:
             generation_config["response_mime_type"] = "application/json"
         if request.temperature is not None:
             generation_config["temperature"] = request.temperature
+        if request.timeout_seconds is not None:
+            generation_config["http_options"] = {"timeout": int(request.timeout_seconds * 1000)}
 
         try:
             if generation_config:
@@ -116,10 +145,22 @@ class GeminiAdapter:
         if not isinstance(text, str) or not text.strip():
             raise AIResponseError("Gemini returned an empty or invalid response.")
 
+        usage = getattr(response, "usage_metadata", None)
+        metadata = (
+            build_usage_metadata(
+                input_tokens=getattr(usage, "prompt_token_count", None),
+                output_tokens=getattr(usage, "candidates_token_count", None),
+                total_tokens=getattr(usage, "total_token_count", None),
+            )
+            if usage is not None
+            else {}
+        )
+
         return LLMResponse(
             text=text,
             provider=self.name,
             model=model_name,
+            metadata=metadata,
         )
 
     def generate_response(self, prompt: str) -> str:

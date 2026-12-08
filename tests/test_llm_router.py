@@ -270,3 +270,140 @@ def test_router_fallback_on_response_error_when_enabled_and_preserves_context():
                 fallback_on_response_error=True,
             )
         )
+    assert router.last_routing_status["outcome"] == "all_fallbacks_exhausted"
+
+
+def test_router_bounded_retries_multi_hop_fallback_and_task_specific_routes():
+    registry = ProviderRegistry()
+
+    # 1. Transient retry succeeds on 2nd attempt without hitting secondary
+    flaky_primary = _make_stub_provider(
+        "gemini",
+        side_effect=[
+            AIProviderError("Gemini timeout (504)"),
+            LLMResponse(text="Recovered primary", provider="gemini", model="gemini-2.5-flash"),
+        ],
+    )
+    secondary = _make_stub_provider("groq", response_text="Groq secondary")
+    registry.register_instance("gemini", flaky_primary)
+    registry.register_instance("groq", secondary)
+
+    retry_router = LLMRouter(
+        registry=registry,
+        task_routes={"chatbot_rag": ["gemini", "groq"]},
+        max_transient_retries=1,
+    )
+    recovered = retry_router.generate(LLMRequest(prompt="Retry test", task_type="chatbot_rag"))
+    assert recovered.provider == "gemini"
+    assert recovered.metadata["fallback_used"] is False
+    assert recovered.metadata["attempt_count_for_winner"] == 2
+    assert recovered.metadata["routing_outcome"] == "primary_success"
+    secondary.generate.assert_not_called()
+
+    # 2. Permanent non-retryable missing-SDK error skips extra retries immediately
+    missing_sdk_stub = _make_stub_provider(
+        "openai",
+        side_effect=AIProviderError("OpenAI optional SDK 'openai' is not installed."),
+    )
+    ollama_stub = _make_stub_provider("ollama", is_local=True, response_text="Ollama final")
+    registry.register_instance(
+        "gemini",
+        _make_stub_provider("gemini", side_effect=AIProviderError("Rate limit 429")),
+    )
+    registry.register_instance(
+        "groq",
+        _make_stub_provider("groq", side_effect=AIResponseError("Malformed JSON")),
+    )
+    registry.register_instance("openai", missing_sdk_stub)
+    registry.register_instance("ollama", ollama_stub)
+
+    multi_router = LLMRouter(registry=registry, max_transient_retries=1)
+    # Task-specific ordering differs: chatbot_rag puts groq before openai; exam_analysis puts openai before groq
+    assert multi_router.resolve_candidates(
+        LLMRequest(prompt="Q", task_type="chatbot_rag")
+    ) == ["gemini", "groq", "openai", "ollama"]
+    assert multi_router.resolve_candidates(
+        LLMRequest(prompt="Q", task_type="exam_analysis")
+    ) == ["gemini", "openai", "groq", "ollama"]
+
+    resp = multi_router.generate(
+        LLMRequest(
+            prompt="Run 4-provider chain",
+            task_type="chatbot_rag",
+            fallback_on_response_error=True,
+        )
+    )
+    assert resp.provider == "ollama"
+    assert resp.model == "ollama-model"
+    assert resp.metadata["fallback_used"] is True
+    assert resp.metadata["routing_outcome"] == "fallback_success"
+    assert resp.metadata["attempted_providers"] == ["gemini", "groq", "openai", "ollama"]
+    assert len(resp.metadata["failed_attempts"]) == 3
+    # Non-retryable SDK missing error called once despite max_transient_retries=1
+    missing_sdk_stub.generate.assert_called_once()
+    assert retry_router.last_routing_status["outcome"] == "primary_success"
+
+
+def test_router_missing_model_404_skips_retries_and_disabled_provider_skipped(monkeypatch):
+    import logging
+    from app.services.llm_provider import wrap_provider_exception
+
+    # 1. Wrap a 404 model-not-found error -> non-retryable, zero wasted retries, falls back to secondary
+    class ModelNotFoundError(Exception):
+        code = 404
+
+    wrapped_404 = wrap_provider_exception(
+        "Gemini",
+        "provider request failed",
+        ModelNotFoundError("models/gemini-3.8-flash is not found"),
+        logging.getLogger("test_router_404"),
+    )
+    assert wrapped_404.status_code == 404
+    assert wrapped_404.retryable is False
+
+    # Wrap a 503 ServerError -> retryable=True
+    class ServerError(Exception):
+        code = 503
+
+    wrapped_503 = wrap_provider_exception(
+        "Gemini",
+        "provider request failed",
+        ServerError("503 UNAVAILABLE"),
+        logging.getLogger("test_router_503"),
+    )
+    assert wrapped_503.status_code == 503
+    assert wrapped_503.retryable is True
+
+    registry = ProviderRegistry()
+    primary_404 = _make_stub_provider("gemini", side_effect=wrapped_404)
+    secondary_ok = _make_stub_provider("ollama", is_local=True, response_text="Ollama rescued")
+    registry.register_instance("gemini", primary_404)
+    registry.register_instance("ollama", secondary_ok)
+
+    router = LLMRouter(
+        registry=registry,
+        task_routes={"exam_analysis": ["gemini", "ollama"]},
+        max_transient_retries=2,
+    )
+    res = router.generate(LLMRequest(prompt="Evaluate", task_type="exam_analysis"))
+    assert res.provider == "ollama"
+    assert res.metadata["fallback_used"] is True
+    # Must NOT waste retries on 404 missing model
+    primary_404.generate.assert_called_once()
+
+    # 2. ServerError retries up to bounded max_transient_retries, then falls back cleanly
+    primary_503 = _make_stub_provider("gemini", side_effect=wrapped_503)
+    registry.register_instance("gemini", primary_503)
+    res_503 = router.generate(LLMRequest(prompt="Evaluate", task_type="exam_analysis"))
+    assert res_503.provider == "ollama"
+    assert primary_503.generate.call_count == 3  # 1 initial + 2 transient retries
+
+    # 3. GEMINI_ENABLED=false skips gemini during resolve_candidates without calling it
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSySyntheticDisabledGeminiKey1234")
+    monkeypatch.setenv("GEMINI_ENABLED", "false")
+    monkeypatch.setenv("OLLAMA_ENABLED", "true")
+    env_registry = ProviderRegistry()
+    assert env_registry.is_available("gemini") is False
+    assert env_registry.is_available("ollama") is True
+    env_router = LLMRouter(registry=env_registry)
+    assert env_router.resolve_candidates(LLMRequest(prompt="Hi", task_type="general")) == ["ollama"]

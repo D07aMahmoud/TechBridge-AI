@@ -267,3 +267,30 @@ def test_routing_overrides_and_invalid_ollama_config(monkeypatch):
         config.is_ollama_enabled()
 
 
+def test_provider_enablement_timeouts_base_urls_and_retries(monkeypatch):
+    monkeypatch.setenv("GEMINI_ENABLED", "false")
+    monkeypatch.setenv("OPENAI_ENABLED", "0")
+    monkeypatch.setenv("GROQ_ENABLED", "yes")
+    assert config.is_provider_enabled("gemini") is False
+    assert config.is_provider_enabled("openai") is False
+    assert config.is_provider_enabled("groq") is True
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1/")
+    assert config.get_provider_base_url("openai") == "https://proxy.example.com/v1"
+    monkeypatch.setenv("GROQ_BASE_URL", "not-http")
+    with pytest.raises(ConfigurationError, match="GROQ_BASE_URL"):
+        config.get_provider_base_url("groq")
+
+    monkeypatch.setenv("OPENAI_TIMEOUT_SECONDS", "15.5")
+    assert config.get_provider_timeout("openai") == 15.5
+    monkeypatch.setenv("OPENAI_TIMEOUT_SECONDS", "-1")
+    with pytest.raises(ConfigurationError, match="OPENAI_TIMEOUT_SECONDS"):
+        config.get_provider_timeout("openai")
+
+    monkeypatch.setenv("LLM_TRANSIENT_RETRIES", "5")
+    assert config.get_llm_transient_retries() == config.MAX_LLM_TRANSIENT_RETRIES
+    monkeypatch.setenv("LLM_TRANSIENT_RETRIES", "-2")
+    with pytest.raises(ConfigurationError, match="LLM_TRANSIENT_RETRIES"):
+        config.get_llm_transient_retries()
+
+

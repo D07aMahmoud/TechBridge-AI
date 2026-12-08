@@ -69,10 +69,14 @@ def test_openai_and_groq_lazy_sdk_and_success(
     assert env_key in str(missing_sdk_exc.value)
     assert "not installed" in str(missing_sdk_exc.value)
 
-    # With mocked optional SDK, lazy client init + JSON mode + caching work
+    # With mocked optional SDK, lazy client init + JSON mode + usage + base_url/timeout work
+    monkeypatch.setenv(f"{adapter.name.upper()}_BASE_URL", "https://custom.endpoint.test/v1/")
+    monkeypatch.setenv(f"{adapter.name.upper()}_TIMEOUT_SECONDS", "12.5")
+
     mock_client = MagicMock()
     mock_client.chat.completions.create.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))]
+        choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+        usage=SimpleNamespace(prompt_tokens=15, completion_tokens=8, total_tokens=23),
     )
     client_factory = MagicMock(return_value=mock_client)
     fake_sdk = types.SimpleNamespace(**{client_attr: client_factory})
@@ -86,12 +90,22 @@ def test_openai_and_groq_lazy_sdk_and_success(
     assert res1.text == '{"ok": true}'
     assert res1.provider == adapter.name
     assert res1.model == expected_model
+    assert res1.metadata == {"input_tokens": 15, "output_tokens": 8, "total_tokens": 23}
     assert res2 == '{"ok": true}'
-    client_factory.assert_called_once_with(api_key=synthetic_key)
+    client_factory.assert_called_once_with(
+        api_key=synthetic_key,
+        base_url="https://custom.endpoint.test/v1",
+    )
     assert mock_client.chat.completions.create.call_count == 2
     first_kwargs = mock_client.chat.completions.create.call_args_list[0].kwargs
     assert first_kwargs["response_format"] == {"type": "json_object"}
     assert first_kwargs["temperature"] == 0.1
+    assert first_kwargs["timeout"] == 12.5
+
+    # Explicit disable flag prevents calls
+    monkeypatch.setenv(f"{adapter.name.upper()}_ENABLED", "false")
+    with pytest.raises(ConfigurationError, match="disabled"):
+        adapter.generate_response("Blocked when disabled")
 
 
 @pytest.mark.parametrize(

@@ -1,3 +1,6 @@
+import logging
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -136,9 +139,45 @@ def test_provider_registry_no_network_checks_and_cloud_optional(monkeypatch):
     assert registry.get_available_providers() == ["ollama"]
     assert registry.get_capabilities("ollama").is_local is True
 
+    # With API key set, OpenAI is still unavailable if optional 'openai' SDK is absent
     monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-SyntheticRegistryTestKey12345")
+    monkeypatch.setitem(sys.modules, "openai", None)
+    assert registry.is_available("openai") is False
+    diag_missing = registry.diagnose_availability("openai")
+    assert diag_missing["dependency_installed"] is False
+    assert "not installed" in str(diag_missing["reason"])
+
+    # Only when BOTH key AND SDK (and enabled flag) are present is OpenAI available
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=MagicMock()))
     assert registry.is_available("openai") is True
     assert "openai" in registry.get_available_providers()
+
+    monkeypatch.setenv("OPENAI_ENABLED", "false")
+    assert registry.is_available("openai") is False
+
+    # Model 404 or malformed JSON in Ollama is classified cleanly
+    monkeypatch.setenv("OLLAMA_ENABLED", "true")
+    ollama_adapter = OllamaAdapter()
+    monkeypatch.setattr(
+        ollama_module.requests,
+        "post",
+        MagicMock(return_value=SimpleNamespace(status_code=404, json=lambda: {})),
+    )
+    with pytest.raises(AIProviderError, match="404"):
+        ollama_adapter.generate_response("Hello")
+
+    monkeypatch.setattr(
+        ollama_module.requests,
+        "post",
+        MagicMock(
+            return_value=SimpleNamespace(
+                status_code=200,
+                json=lambda: (_ for _ in ()).throw(ValueError("bad json")),
+            )
+        ),
+    )
+    with pytest.raises(AIResponseError, match="malformed JSON"):
+        ollama_adapter.generate_response("Hello")
 
     with pytest.raises(ConfigurationError, match="Unknown LLM provider"):
         registry.get_provider("anthropic")
