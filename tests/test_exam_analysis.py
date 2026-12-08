@@ -1,6 +1,7 @@
 
 import pytest
 
+from app.core.exceptions import AIResponseError
 from app.services.exam_analysis_service import (
     exam_analysis_service
 )
@@ -92,3 +93,20 @@ def test_invalid_gemini_json(monkeypatch):
             question="What is SQL?",
             student_answer="SQL manages databases."
         )
+
+
+@pytest.mark.parametrize("empty_response", [None, "", "   \n\t  "])
+def test_empty_gemini_response_raises_ai_response_error(monkeypatch, empty_response):
+
+    monkeypatch.setattr(
+        "app.services.exam_analysis_service.gemini_service.generate_response",
+        lambda prompt: empty_response,
+    )
+
+    with pytest.raises(AIResponseError) as exc_info:
+        exam_analysis_service.analyze_answer(
+            question="What is SQL?",
+            student_answer="SQL manages databases.",
+        )
+
+    assert isinstance(exc_info.value, ValueError)

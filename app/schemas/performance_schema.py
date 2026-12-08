@@ -1,6 +1,20 @@
-
-from pydantic import BaseModel, Field
+import math
 from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def _require_finite(value: float, field_name: str) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{field_name} must be a finite number.")
+    return value
+
+
+def _require_non_blank(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty.")
+    return cleaned
 
 
 class GradeInput(BaseModel):
@@ -8,15 +22,42 @@ class GradeInput(BaseModel):
     score: float = Field(ge=0)
     max_score: float = Field(gt=0)
 
+    @field_validator("subject")
+    @classmethod
+    def validate_subject(cls, value: str) -> str:
+        return _require_non_blank(value, "subject")
+
+    @field_validator("score", "max_score")
+    @classmethod
+    def validate_finite_grade(cls, value: float, info) -> float:
+        return _require_finite(value, info.field_name)
+
 
 class SubmissionInput(BaseModel):
     assignment: str
     status: str
     score: float | None = Field(default=None, ge=0)
 
+    @field_validator("assignment", "status")
+    @classmethod
+    def validate_non_blank_strings(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("score")
+    @classmethod
+    def validate_finite_score(cls, value: float | None) -> float | None:
+        if value is not None:
+            return _require_finite(value, "score")
+        return value
+
 
 class PreviousPerformance(BaseModel):
     average_score: float = Field(ge=0)
+
+    @field_validator("average_score")
+    @classmethod
+    def validate_finite_average(cls, value: float) -> float:
+        return _require_finite(value, "average_score")
 
 
 class PerformanceAnalysisInput(BaseModel):
@@ -35,6 +76,11 @@ class PerformanceAnalysisInput(BaseModel):
     )
 
     previous_performance: PreviousPerformance | None = None
+
+    @field_validator("student_id")
+    @classmethod
+    def validate_student_id(cls, value: str) -> str:
+        return _require_non_blank(value, "student_id")
 
 
 class PerformanceAnalysisResult(BaseModel):

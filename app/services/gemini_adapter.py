@@ -1,0 +1,128 @@
+import os
+from typing import Any
+
+from google import genai
+
+from app.core import config as app_config
+from app.core.config import get_gemini_api_key
+from app.core.exceptions import (
+    AIProviderError,
+    AIResponseError,
+    ConfigurationError,
+)
+from app.core.logging import get_logger
+from app.services.llm_provider import (
+    LLMRequest,
+    LLMResponse,
+    ProviderCapabilities,
+    wrap_provider_exception,
+)
+
+logger = get_logger(__name__)
+
+
+class GeminiAdapter:
+    """LLMProvider adapter backed by the Google GenAI SDK."""
+
+    name = "gemini"
+    capabilities = ProviderCapabilities(
+        supports_json_mode=True,
+        supports_system_prompt=True,
+        is_local=False,
+    )
+
+    def __init__(
+        self,
+        model: str | None = None,
+        client: Any | None = None,
+    ) -> None:
+        self._model = model
+        self._client = client
+        self.model = self._resolve_model()
+
+    def _resolve_model(self) -> str:
+        """Resolve the configured Gemini model name without failing at init time."""
+        if self._model is not None:
+            return self._model.strip()
+
+        if app_config.GEMINI_MODEL != app_config._IMPORTED_GEMINI_MODEL:
+            raw_model = app_config.GEMINI_MODEL
+        else:
+            raw_model = os.getenv("GEMINI_MODEL", app_config.DEFAULT_GEMINI_MODEL)
+
+        return raw_model.strip() if isinstance(raw_model, str) else ""
+
+    def _get_client(self) -> Any:
+        """Lazily initialize and return the Gemini SDK client."""
+        if self._client is not None:
+            return self._client
+
+        api_key = get_gemini_api_key()
+        try:
+            self._client = genai.Client(api_key=api_key)
+        except ConfigurationError:
+            raise
+        except Exception as exc:
+            raise wrap_provider_exception(
+                "Gemini",
+                "client initialization failed",
+                exc,
+                logger,
+            ) from None
+
+        return self._client
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        """Generate a normalized response from Gemini for a structured LLMRequest."""
+        if not isinstance(request.prompt, str) or not request.prompt.strip():
+            raise ValueError("Prompt cannot be empty.")
+
+        raw_model = request.model if request.model is not None else self.model
+        model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+        if not model_name:
+            raise ConfigurationError("GEMINI_MODEL is missing.")
+
+        client = self._get_client()
+
+        generation_config: dict[str, object] = {}
+        if request.json_mode:
+            generation_config["response_mime_type"] = "application/json"
+        if request.temperature is not None:
+            generation_config["temperature"] = request.temperature
+
+        try:
+            if generation_config:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=request.prompt,
+                    config=generation_config,
+                )
+            else:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=request.prompt,
+                )
+        except (ConfigurationError, AIProviderError, AIResponseError):
+            raise
+        except Exception as exc:
+            raise wrap_provider_exception(
+                "Gemini",
+                "provider request failed",
+                exc,
+                logger,
+            ) from None
+
+        text = getattr(response, "text", None) if response is not None else None
+        if not isinstance(text, str) or not text.strip():
+            raise AIResponseError("Gemini returned an empty or invalid response.")
+
+        return LLMResponse(
+            text=text,
+            provider=self.name,
+            model=model_name,
+        )
+
+    def generate_response(self, prompt: str) -> str:
+        """Generate a text response from Gemini for a non-empty prompt."""
+        return self.generate(LLMRequest(prompt=prompt)).text
+
